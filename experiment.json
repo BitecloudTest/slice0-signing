@@ -1,1 +1,1 @@
-{"recursive": true, "signature-repository": "", "key-test": false}
+{"recursive": false, "signature-repository": "ghcr.io/bitecloudtest/slice0-signing-sigs", "key-test": true}
