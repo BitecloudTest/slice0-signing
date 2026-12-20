@@ -1,0 +1,152 @@
+# Stand-in for the future public bitecloud/deploy-action (slice 0, check 7).
+# phase "build": buildx for linux/amd64 and linux/arm64 with provenance (an index with
+# attestations), pushed with the job's GITHUB_TOKEN; outputs the index digest.
+# phase "sign": checks the repository is public, then signs that digest keyless with cosign.
+# A permission is the job's, not a step's, so the workflow runs the phases as two jobs and
+# only the sign job holds id-token: write.
+name: deploy (slice 0 stand-in)
+description: Build, push and sign an image.
+inputs:
+  phase:
+    description: build or sign
+    required: true
+  image:
+    description: The image's repository, such as ghcr.io/owner/name (no tag).
+    required: true
+  token:
+    description: A token that can push to the image's repository (GITHUB_TOKEN).
+    required: true
+  context:
+    description: The build context.
+    default: app
+  digest:
+    description: sign only. The digest to sign (the build phase's output).
+    default: ""
+  recursive:
+    description: sign only. Also sign each manifest in the index (cosign --recursive).
+    default: "false"
+  signature-repository:
+    description: sign only. Keep the signatures in this repository instead (COSIGN_REPOSITORY).
+    default: ""
+  allow-private:
+    description: sign only. Sign to the public log from a private repository too.
+    default: "false"
+  key-test:
+    description: sign only. Also sign with a throwaway key, as the company controller would.
+    default: "false"
+outputs:
+  digest:
+    description: The pushed index's digest.
+    value: ${{ steps.build.outputs.digest }}
+runs:
+  using: composite
+  steps:
+    - name: Check the phase
+      shell: bash
+      env:
+        PHASE: ${{ inputs.phase }}
+      run: |
+        case "$PHASE" in build|sign) ;; *) echo "::error::phase must be build or sign"; exit 1 ;; esac
+
+    - name: Log in to ghcr.io
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ inputs.token }}
+
+    - name: Set up QEMU
+      if: inputs.phase == 'build'
+      uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+    - name: Set up buildx
+      if: inputs.phase == 'build'
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+    - name: Build and push
+      id: build
+      if: inputs.phase == 'build'
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: ${{ inputs.context }}
+        platforms: linux/amd64,linux/arm64
+        provenance: mode=max
+        push: true
+        tags: ${{ inputs.image }}:run-${{ github.run_id }}-${{ github.run_attempt }}
+
+    # The event payload's repository.private is the event's snapshot: a re-run replays the
+    # original event, so it can say "public" after the repository turned private. The API is
+    # read now, so it decides; the payload is only logged beside it. Fails closed.
+    - name: Check the repository's visibility
+      if: inputs.phase == 'sign'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        EVENT_PRIVATE: ${{ github.event.repository.private }}
+        ALLOW_PRIVATE: ${{ inputs.allow-private }}
+      run: |
+        set -euo pipefail
+        if ! api_private="$(gh api "repos/${REPO}" --jq .private)"; then
+          echo "::error::Could not read the repository's visibility; not signing."
+          exit 1
+        fi
+        echo "visibility: API private=${api_private}; event payload private=${EVENT_PRIVATE:-<absent>}"
+        if [[ "$api_private" != "false" && "$ALLOW_PRIVATE" != "true" ]]; then
+          echo "::error::The repository is private (or unknown); not signing to the public log."
+          exit 1
+        fi
+
+    - name: Install cosign
+      if: inputs.phase == 'sign'
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      with:
+        cosign-release: v3.1.7
+
+    - name: Sign keyless
+      if: inputs.phase == 'sign'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        DIGEST: ${{ inputs.digest }}
+        RECURSIVE: ${{ inputs.recursive }}
+        SIGREPO: ${{ inputs.signature-repository }}
+      run: |
+        set -euo pipefail
+        [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::digest must be sha256:<64 hex>"; exit 1; }
+        args=(sign --yes)
+        if [[ "$RECURSIVE" == "true" ]]; then args+=(--recursive); fi
+        if [[ -n "$SIGREPO" ]]; then export COSIGN_REPOSITORY="$SIGREPO"; fi
+        cosign version | grep GitVersion
+        cosign "${args[@]}" "${IMAGE}@${DIGEST}"
+
+    # The company controller's way (service-stack internal/deploy/signer.go): a key, no
+    # transparency log, the classic signature. The key is made here and thrown away; the step
+    # verifies with its public half, with and without COSIGN_REPOSITORY.
+    - name: Sign with a throwaway key
+      if: inputs.phase == 'sign' && inputs.key-test == 'true'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        DIGEST: ${{ inputs.digest }}
+        SIGREPO: ${{ inputs.signature-repository }}
+      run: |
+        set -euo pipefail
+        [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::digest must be sha256:<64 hex>"; exit 1; }
+        dir="$(mktemp -d)"
+        trap 'rm -rf "$dir"' EXIT
+        cd "$dir"
+        export COSIGN_PASSWORD=""
+        cosign generate-key-pair >/dev/null
+        if [[ -n "$SIGREPO" ]]; then export COSIGN_REPOSITORY="$SIGREPO"; fi
+        cosign sign --yes --key cosign.key --tlog-upload=false \
+          --use-signing-config=false --new-bundle-format=false "${IMAGE}@${DIGEST}"
+        echo "--- verify with the key, COSIGN_REPOSITORY=${COSIGN_REPOSITORY:-<unset>}"
+        cosign verify --key cosign.pub --insecure-ignore-tlog=true "${IMAGE}@${DIGEST}" >/dev/null
+        echo "key verify: OK"
+        if [[ -n "$SIGREPO" ]]; then
+          echo "--- verify with the key, COSIGN_REPOSITORY unset"
+          if (unset COSIGN_REPOSITORY; cosign verify --key cosign.pub --insecure-ignore-tlog=true "${IMAGE}@${DIGEST}" >/dev/null); then
+            echo "key verify without COSIGN_REPOSITORY: OK (a signature is beside the image)"
+          else
+            echo "key verify without COSIGN_REPOSITORY: no signature beside the image"
+          fi
+        fi

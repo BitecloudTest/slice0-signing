@@ -1,0 +1,65 @@
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      recursive:
+        description: Sign each manifest in the index too.
+        type: boolean
+        default: false
+      signature-repository:
+        description: Keep the signatures in this repository (COSIGN_REPOSITORY).
+        type: string
+        default: ""
+      key-test:
+        description: Also sign with a throwaway key.
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/bitecloudtest/slice0-signing
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the repository
+      packages: write # push the image to ghcr.io
+    outputs:
+      digest: ${{ steps.deploy.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: deploy
+        uses: ./.github/actions/deploy
+        with:
+          phase: build
+          image: ${{ env.IMAGE }}
+          token: ${{ github.token }}
+
+  # A permission is the job's, not a step's: only this job can mint an OIDC token for the
+  # repository's workflow identity.
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the repository (the local action)
+      packages: write # push the signature to ghcr.io
+      id-token: write # keyless signing: an OIDC token for Fulcio
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/deploy
+        with:
+          phase: sign
+          image: ${{ env.IMAGE }}
+          token: ${{ github.token }}
+          digest: ${{ needs.build.outputs.digest }}
+          recursive: ${{ inputs.recursive || 'false' }}
+          signature-repository: ${{ inputs.signature-repository }}
+          key-test: ${{ inputs.key-test || 'false' }}
