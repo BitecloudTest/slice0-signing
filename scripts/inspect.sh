@@ -22,8 +22,10 @@ section "index $DIGEST"
 api "$repo" "manifests/$DIGEST" "$ACCEPT_ALL" | jq -c '{mediaType, manifests: [.manifests[] | {digest, platform: ((.platform.os // "") + "/" + (.platform.architecture // "")), ref: .annotations["vnd.docker.reference.type"]}]}'
 mapfile -t platform_digests < <(api "$repo" "manifests/$DIGEST" "$ACCEPT_ALL" | jq -r '.manifests[] | select(.platform.os != "unknown") | .digest')
 
-section "tags in $repo"
-api "$repo" "tags/list" | jq -c .tags
+for r in "$repo" ${SIGREPO:+"${SIGREPO#ghcr.io/}"}; do
+  section "tags in $r"
+  api "$r" "tags/list" | jq -c .tags
+done
 
 for target in "$DIGEST" "${platform_digests[@]}"; do
   section "referrers API for $target in $repo"

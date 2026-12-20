@@ -119,8 +119,9 @@ runs:
         cosign "${args[@]}" "${IMAGE}@${DIGEST}"
 
     # The company controller's way (service-stack internal/deploy/signer.go): a key, no
-    # transparency log, the classic signature. The key is made here and thrown away; the step
-    # verifies with its public half, with and without COSIGN_REPOSITORY.
+    # transparency log. (a) the classic signature, as signer.go writes it today; (b) cosign 3's
+    # default bundle format. The key is made here and thrown away; the step verifies with its
+    # public half, and reports where each signature went.
     - name: Sign with a throwaway key
       if: inputs.phase == 'sign' && inputs.key-test == 'true'
       shell: bash
@@ -129,7 +130,7 @@ runs:
         DIGEST: ${{ inputs.digest }}
         SIGREPO: ${{ inputs.signature-repository }}
       run: |
-        set -euo pipefail
+        set -uo pipefail
         [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::digest must be sha256:<64 hex>"; exit 1; }
         dir="$(mktemp -d)"
         trap 'rm -rf "$dir"' EXIT
@@ -137,16 +138,17 @@ runs:
         export COSIGN_PASSWORD=""
         cosign generate-key-pair >/dev/null
         if [[ -n "$SIGREPO" ]]; then export COSIGN_REPOSITORY="$SIGREPO"; fi
-        cosign sign --yes --key cosign.key --tlog-upload=false \
-          --use-signing-config=false --new-bundle-format=false "${IMAGE}@${DIGEST}"
-        echo "--- verify with the key, COSIGN_REPOSITORY=${COSIGN_REPOSITORY:-<unset>}"
-        cosign verify --key cosign.pub --insecure-ignore-tlog=true "${IMAGE}@${DIGEST}" >/dev/null
-        echo "key verify: OK"
-        if [[ -n "$SIGREPO" ]]; then
-          echo "--- verify with the key, COSIGN_REPOSITORY unset"
-          if (unset COSIGN_REPOSITORY; cosign verify --key cosign.pub --insecure-ignore-tlog=true "${IMAGE}@${DIGEST}" >/dev/null); then
-            echo "key verify without COSIGN_REPOSITORY: OK (a signature is beside the image)"
-          else
-            echo "key verify without COSIGN_REPOSITORY: no signature beside the image"
-          fi
-        fi
+        ref="${IMAGE}@${DIGEST}"
+        try() { # $1: label, rest: the command
+          local label="$1"; shift
+          if out="$("$@" 2>&1)"; then echo "OK   $label"; else echo "FAIL $label: $(tail -n1 <<<"$out")"; fi
+          grep -h "Pushing signature" <<<"$out" || true
+        }
+        echo "COSIGN_REPOSITORY=${COSIGN_REPOSITORY:-<unset>}"
+        try "(a) sign, classic" cosign sign --yes --key cosign.key --tlog-upload=false \
+          --use-signing-config=false --new-bundle-format=false "$ref"
+        try "(a) verify, classic" cosign verify --key cosign.pub --insecure-ignore-tlog=true --new-bundle-format=false "$ref"
+        try "(a) verify, classic, COSIGN_REPOSITORY unset" env -u COSIGN_REPOSITORY \
+          cosign verify --key cosign.pub --insecure-ignore-tlog=true --new-bundle-format=false "$ref"
+        try "(b) sign, bundle" cosign sign --yes --key cosign.key --tlog-upload=false --use-signing-config=false "$ref"
+        try "(b) verify, bundle" cosign verify --key cosign.pub --insecure-ignore-tlog=true "$ref"

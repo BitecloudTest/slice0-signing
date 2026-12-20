@@ -71,6 +71,7 @@ jobs:
   # Test harness, not part of the action: where the signatures went and what verifies.
   inspect:
     needs: [build, sign]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read # check out the repository
