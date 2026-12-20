@@ -1,0 +1,42 @@
+# Test harness for check 7: inspect a pushed index's signatures (scripts/inspect.sh). The
+# package is private, so this runs where GITHUB_TOKEN can read it.
+name: inspect
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: The index digest to inspect (sha256:...).
+        type: string
+        required: true
+      signature-repository:
+        description: Where the signatures were kept, if not beside the image.
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the repository
+      packages: read # read the image and its signatures
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Inspect
+        env:
+          IMAGE: ghcr.io/bitecloudtest/slice0-signing
+          DIGEST: ${{ inputs.digest }}
+          SIGREPO: ${{ inputs.signature-repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/inspect.sh
