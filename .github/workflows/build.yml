@@ -1,22 +1,11 @@
 name: build
+# The App that drives this test can push but not dispatch, so a push sets the experiment:
+# experiment.json says whether to sign recursively, where to keep the signatures and whether to
+# sign with a throwaway key too.
 on:
   push:
     branches: [main]
-    paths: [app/**, .github/actions/**, .github/workflows/build.yml]
-  workflow_dispatch:
-    inputs:
-      recursive:
-        description: Sign each manifest in the index too.
-        type: boolean
-        default: false
-      signature-repository:
-        description: Keep the signatures in this repository (COSIGN_REPOSITORY).
-        type: string
-        default: ""
-      key-test:
-        description: Also sign with a throwaway key.
-        type: boolean
-        default: false
+    paths: [app/**, .github/actions/**, .github/workflows/build.yml, experiment.json, scripts/inspect.sh]
 
 permissions: {}
 
@@ -31,10 +20,24 @@ jobs:
       packages: write # push the image to ghcr.io
     outputs:
       digest: ${{ steps.deploy.outputs.digest }}
+      recursive: ${{ steps.experiment.outputs.recursive }}
+      signature-repository: ${{ steps.experiment.outputs.signature-repository }}
+      key-test: ${{ steps.experiment.outputs.key-test }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - id: experiment
+        run: |
+          {
+            echo "recursive=$(jq -r '.recursive == true' experiment.json)"
+            echo "key-test=$(jq -r '.["key-test"] == true' experiment.json)"
+            repo="$(jq -r '.["signature-repository"] // ""' experiment.json)"
+            if [[ -n "$repo" && ! "$repo" =~ ^ghcr\.io/bitecloudtest/[a-z0-9._-]+$ ]]; then
+              echo "::error::signature-repository must be under ghcr.io/bitecloudtest/"; exit 1
+            fi
+            echo "signature-repository=$repo"
+          } >>"$GITHUB_OUTPUT"
       - id: deploy
         uses: ./.github/actions/deploy
         with:
@@ -61,6 +64,33 @@ jobs:
           image: ${{ env.IMAGE }}
           token: ${{ github.token }}
           digest: ${{ needs.build.outputs.digest }}
-          recursive: ${{ inputs.recursive || 'false' }}
-          signature-repository: ${{ inputs.signature-repository }}
-          key-test: ${{ inputs.key-test || 'false' }}
+          recursive: ${{ needs.build.outputs.recursive }}
+          signature-repository: ${{ needs.build.outputs.signature-repository }}
+          key-test: ${{ needs.build.outputs.key-test }}
+
+  # Test harness, not part of the action: where the signatures went and what verifies.
+  inspect:
+    needs: [build, sign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the repository
+      packages: read # read the image and its signatures
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Inspect
+        env:
+          IMAGE: ${{ env.IMAGE }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          SIGREPO: ${{ needs.build.outputs.signature-repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/inspect.sh
